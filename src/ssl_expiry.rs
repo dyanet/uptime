@@ -4,7 +4,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use rustls::pki_types::ServerName;
 
 /// Days-until-expiry thresholds that trigger an email (descending).
@@ -36,12 +36,14 @@ const REDIRECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Key: domain, Value: last threshold that was emailed (e.g. 15, 7, 1, 0).
 pub type SslAlertState = HashMap<String, i64>;
 
-/// Parse the certificate already verified by an HTTP transport. Hosted jobs use
-/// this to avoid a second connection or an unguarded DNS/redirect lookup.
-pub fn certificate_expiry_date(der: &[u8]) -> Option<NaiveDate> {
-    let (_, certificate) = x509_parser::parse_x509_certificate(der).ok()?;
-    chrono::DateTime::from_timestamp(certificate.validity().not_after.timestamp(), 0)
-        .map(|date| date.date_naive())
+/// Read the UTC expiration instant from a DER-encoded leaf certificate.
+/// Use the full timestamp for alert thresholds and its date for display.
+pub fn certificate_expiry_date(der: &[u8]) -> Result<NaiveDateTime, String> {
+    let (_, certificate) =
+        x509_parser::parse_x509_certificate(der).map_err(|e| format!("x509 parse: {e}"))?;
+    DateTime::from_timestamp(certificate.validity().not_after.timestamp(), 0)
+        .map(|expiry| expiry.naive_utc())
+        .ok_or_else(|| "certificate expiry is outside the supported date range".to_string())
 }
 
 /// Determine which threshold (if any) should trigger an email.
@@ -111,16 +113,6 @@ fn check_ssl_expiry_host(host: &str, display_domain: Option<String>) -> SslExpir
         checked_host: display_domain.map(|_| host.to_string()),
     };
 
-    // Ensure a crypto provider is installed (idempotent after first call).
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-
     let server_name = match ServerName::try_from(domain.to_string()) {
         Ok(sn) => sn,
         Err(e) => {
@@ -129,13 +121,14 @@ fn check_ssl_expiry_host(host: &str, display_domain: Option<String>) -> SslExpir
         }
     };
 
-    let mut conn = match rustls::ClientConnection::new(Arc::new(config), server_name) {
-        Ok(c) => c,
-        Err(e) => {
-            result.error = Some(format!("TLS connection setup: {e}"));
-            return result;
-        }
-    };
+    let mut conn =
+        match rustls::ClientConnection::new(Arc::new(crate::tls::client_config()), server_name) {
+            Ok(c) => c,
+            Err(e) => {
+                result.error = Some(format!("TLS connection setup: {e}"));
+                return result;
+            }
+        };
 
     // Resolve and connect with timeout.
     let addr = format!("{domain}:443");
@@ -188,34 +181,12 @@ fn check_ssl_expiry_host(host: &str, display_domain: Option<String>) -> SslExpir
         }
     };
 
-    // Parse the leaf certificate to get notAfter.
-    let leaf = &certs[0];
-    match x509_parser::parse_x509_certificate(leaf.as_ref()) {
-        Ok((_, cert)) => {
-            let not_after = cert.validity().not_after.to_datetime();
-            let expiry = NaiveDateTime::new(
-                NaiveDate::from_ymd_opt(
-                    not_after.year(),
-                    not_after.month() as u32,
-                    not_after.day() as u32,
-                )
-                .unwrap(),
-                chrono::NaiveTime::from_hms_opt(
-                    not_after.hour() as u32,
-                    not_after.minute() as u32,
-                    not_after.second() as u32,
-                )
-                .unwrap(),
-            );
-            let now = Utc::now().naive_utc();
-            let days = (expiry - now).num_days();
-
-            result.days_remaining = Some(days);
+    match certificate_expiry_date(&certs[0]) {
+        Ok(expiry) => {
+            result.days_remaining = Some((expiry - Utc::now().naive_utc()).num_days());
             result.expiry_date = Some(expiry.format("%Y-%m-%d").to_string());
         }
-        Err(e) => {
-            result.error = Some(format!("x509 parse: {e}"));
-        }
+        Err(error) => result.error = Some(error),
     }
 
     result

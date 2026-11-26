@@ -15,8 +15,7 @@
 #   MAILPIT_PORT=9025 ./harness/run.sh                          # if 8025 is taken
 #
 # Requires: docker with compose v2, curl. jq is optional (grep fallback).
-# Network: the monitor resolves names ONLY via Google public DNS (8.8.8.8), so
-# *.127.0.0.1.nip.io must be resolvable through it from inside Docker.
+# Docker DNS resolves the three monitored nginx names on the Compose network.
 # Runs under bash on Linux, macOS and Git Bash on Windows.
 set -euo pipefail
 
@@ -241,7 +240,7 @@ compose up -d --no-build
 # ── 4. first check cycle (runs immediately on start) ─────────────────────────
 
 wait_until 120 "first check cycle (all 4 domains in data/uptime.jsonl)" all_domains_logged \
-  || die "monitor did not log all four domains within 120s. The monitor resolves names ONLY via Google DNS (8.8.8.8): is *.127.0.0.1.nip.io resolvable through it from inside Docker?"
+  || die "monitor did not log all four domains within 120s. Check the monitor logs and the target's Docker network aliases."
 pass "first cycle logged all four domains"
 
 # ── 5. uptime.jsonl assertions ───────────────────────────────────────────────

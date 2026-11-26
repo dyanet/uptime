@@ -32,6 +32,12 @@ services:
   # where nginx answers per server_name (200 / 503 / rewritable page).
   target:
     image: nginx:alpine
+    networks:
+      default:
+        aliases:
+          - up.127.0.0.1.nip.io
+          - down.127.0.0.1.nip.io
+          - changed.127.0.0.1.nip.io
     volumes:
       - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
       - ./nginx/html:/usr/share/nginx/html:ro
@@ -44,11 +50,6 @@ services:
       context: ..
     volumes:
       - ./data:/data
-    # Share the network namespace of `target`, so that 127.0.0.1 inside the
-    # monitor IS the nginx container. The monitored names are public wildcard
-    # DNS names (*.127.0.0.1.nip.io) that resolve to 127.0.0.1 via Google DNS,
-    # which is the only resolver the monitor's checker uses.
-    network_mode: "service:target"
     depends_on:
       mailpit:
         condition: service_healthy

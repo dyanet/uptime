@@ -68,32 +68,14 @@ Generated files (`harness/data/uptime.jsonl`, `baselines.json`, `errors.jsonl`,
 `compose.log`) are git-ignored; `env` and `domains.csv` are committed and
 contain no secrets.
 
-## The DNS dependency
+## Harness DNS
 
-The monitor's checker resolves domains through Google Public DNS
-(`8.8.8.8`/`8.8.4.4`), not through the host or Docker resolver. The harness
-therefore cannot use `/etc/hosts` or Docker service names for the monitored
-sites. Instead it uses public wildcard names that resolve to `127.0.0.1`:
-
-- `up.127.0.0.1.nip.io`, `down.127.0.0.1.nip.io`, `changed.127.0.0.1.nip.io`
-  (healthy / 503 / rewritable), and
-- `nxdomain.invalid`, which never resolves.
-
-and runs the monitor with `network_mode: "service:target"`, so that
-`127.0.0.1` inside the monitor container *is* the nginx container. nginx
-listens on port 80 only; the HTTPS attempt is refused, which triggers the
-monitor's documented HTTP fallback, and nginx then answers by `server_name`.
-
-If `*.127.0.0.1.nip.io` cannot be resolved via `8.8.8.8` from inside Docker
-(nip.io outage, or a network that blocks Google DNS), step 1 times out and the
-script says so. Check with:
-
-```bash
-docker run --rm alpine nslookup up.127.0.0.1.nip.io 8.8.8.8
-```
-
-The SMTP host (`mailpit`) is resolved by the system resolver, so Docker's
-service discovery works for it.
+Docker DNS maps the three monitored site names to the nginx container using
+network aliases on the `target` service. nginx listens on port 80. A refused
+HTTPS connection exercises the monitor's HTTP fallback, and nginx serves the
+healthy, 503 or rewritable page according to the request's hostname. The same
+resolver supplies the SMTP address for `mailpit`. The reserved name
+`nxdomain.invalid` exercises the DNS failure path.
 
 ## Looking at the mail
 
@@ -108,12 +90,13 @@ curl -s -G --data-urlencode 'query=subject:"DNS Error"' http://127.0.0.1:8025/ap
 ## Adapting it
 
 - **Different scenarios**: add a `server` block to `nginx/default.conf` with a
-  new `<name>.127.0.0.1.nip.io` server name and a row to `data/domains.csv`,
+  new `<name>.127.0.0.1.nip.io` server name, a matching `target` network alias
+  in `docker-compose.yml` and a row to `data/domains.csv`,
   then add `assert_field` / `assert_mail` lines to `run.sh`.
 - **Real SMTP**: point `data/env` at your relay (and set `UPTIME_SMTP_TLS=true`);
   the Mailpit assertions in `run.sh` then no longer apply.
-- **Real sites**: any public domain can go into `data/domains.csv`; the
-  `network_mode` trick only matters for the local nginx names.
+- **Real sites**: add the public domain to `data/domains.csv`. Docker forwards
+  lookups for public sites to its upstream resolver.
 - **Intervals**: the monitor accepts `30m`, `1h`, `3h`, `24h` only. The harness
   relies on the first cycle running immediately at start-up, which is why it
   restarts the monitor to trigger the second cycle instead of waiting 30 min.

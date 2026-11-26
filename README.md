@@ -81,7 +81,7 @@ Every option works as a CLI flag or an environment variable.
 | `--log-file` | `UPTIME_LOG_FILE` | `/data/uptime.jsonl` | JSONL uptime log path |
 | `--error-log` | `UPTIME_ERROR_LOG` | `/data/errors.jsonl` | JSONL error log path |
 
-**DNS resolution.** Domain checks resolve names through Google Public DNS (`8.8.8.8` / `8.8.4.4`), not through the host's configured resolver. Names that only exist in a private or split-horizon DNS zone are therefore not resolvable, and on networks that block outbound DNS to Google every domain is reported as a DNS failure. The SMTP host and the daily SSL-expiry probe use the system resolver.
+**DNS and TLS.** The standalone monitor uses the system resolver. Both the HTTPS health check and the daily certificate-expiry check verify certificates against the bundled Mozilla roots. Hosted callers can supply their own HTTP client to control DNS, redirects and trust.
 
 ## Domain File Format
 
@@ -119,11 +119,14 @@ Each check appends a JSON line to the log file:
 | `timestamp` | string | RFC 3339 UTC |
 | `domain` | string | Domain checked |
 | `up` | bool | `true` if DNS ok, no SSL/connection error, HTTP 2xx/3xx |
-| `dns_ok` | bool | DNS resolution succeeded |
+| `dns_ok` | bool | False when the HTTP transport reports a DNS failure |
 | `http_status` | int \| null | HTTP status code |
 | `ssl_error` | string \| null | SSL error detail |
-| `response_size` | int \| null | Body size in bytes (2xx only) |
+| `response_size` | int \| null | Body size in bytes for complete 2xx responses up to 8 MiB |
 | `error` | string \| null | Connection/timeout error |
+
+A 2xx response larger than 8 MiB keeps its HTTP status. The monitor skips the
+content hash and baseline update for that check.
 
 Quick uptime percentage with `jq`:
 

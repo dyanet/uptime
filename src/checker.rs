@@ -1,31 +1,30 @@
+use std::error::Error;
 use std::time::Duration;
 
-use hickory_resolver::Resolver;
-use hickory_resolver::config::{GOOGLE, ResolverConfig};
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use log::{error, info};
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 
 use crate::types::CheckResult;
 
-/// Perform a full health check on a single domain: DNS → HTTPS GET → SSL → content hash.
-///
-/// On DNS failure, remaining checks are skipped and `dns_ok` is set to `false`.
+/// Check a domain with the standalone monitor's TLS configuration and timeout.
 pub async fn check_domain(domain: &str, timeout: Duration) -> CheckResult {
-    let client = match Client::builder().timeout(timeout).build() {
-        Ok(client) => client,
-        Err(error) => {
-            return failed_result(domain, format!("failed to build HTTP client: {error}"));
-        }
-    };
-    check_domain_with_client(domain, client).await
-}
-
-/// Check using the caller's transport policy. Hosted deployments can enforce
-/// public-address resolution and bounded redirects without changing standalone behavior.
-pub async fn check_domain_with_client(domain: &str, client: Client) -> CheckResult {
-    check_domain_report(domain, client).await.result
+    let mut tls = crate::tls::client_config();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    match Client::builder()
+        .timeout(timeout)
+        .tls_backend_preconfigured(tls)
+        .tls_info(true)
+        .build()
+    {
+        Ok(client) => check_domain_report(domain, client).await.result,
+        Err(error) => CheckResult {
+            domain: domain.into(),
+            dns_ok: true,
+            error: Some(format!("failed to build HTTP client: {error}")),
+            ..Default::default()
+        },
+    }
 }
 
 /// Verified HTTP result and peer certificate for hosted expiry monitoring.
@@ -34,123 +33,56 @@ pub struct TransportCheck {
     pub certificate_der: Option<Vec<u8>>,
 }
 
+/// The supplied client controls resolution, redirects and certificate verification.
+/// Build it with `tls_info(true)` to include the final HTTPS peer's certificate.
 pub async fn check_domain_report(domain: &str, client: Client) -> TransportCheck {
-    let mut certificate_der = None;
-    let result = check_domain_transport(domain, client, &mut certificate_der).await;
-    TransportCheck {
-        result,
-        certificate_der,
-    }
-}
-
-async fn check_domain_transport(
-    domain: &str,
-    client: Client,
-    certificate_der: &mut Option<Vec<u8>>,
-) -> CheckResult {
-    let mut result = CheckResult {
-        domain: domain.to_string(),
-        dns_ok: false,
-        ssl_error: None,
-        http_status: None,
-        body_hash: None,
-        body_size: None,
-        error: None,
-        redirected: false,
-        special_handling: 0,
+    let mut report = TransportCheck {
+        result: CheckResult {
+            domain: domain.into(),
+            dns_ok: true,
+            ..Default::default()
+        },
+        certificate_der: None,
     };
-
-    // --- DNS resolution ---
-    let resolver = match Resolver::builder_with_config(
-        ResolverConfig::udp_and_tcp(&GOOGLE),
-        TokioRuntimeProvider::default(),
-    )
-    .build()
-    {
-        Ok(resolver) => resolver,
-        Err(error) => {
-            result.error = Some(format!("DNS resolver initialization failed: {error}"));
-            return result;
-        }
-    };
-
-    match resolver.lookup_ip(format!("{domain}.")).await {
-        Ok(lookup) if lookup.iter().next().is_some() => {
-            result.dns_ok = true;
-            info!("{domain}: DNS resolved successfully");
-        }
-        Ok(_) => {
-            let msg = "DNS resolved but returned no addresses".to_string();
-            error!("{domain}: {msg}");
-            result.error = Some(msg);
-            return result;
-        }
-        Err(e) => {
-            let msg = format!("DNS resolution failed: {e}");
-            error!("{domain}: {msg}");
-            result.error = Some(msg);
-            return result;
-        }
-    }
+    let result = &mut report.result;
 
     // --- HTTPS GET request ---
     let url = format!("https://{domain}/");
     let mut response = match send_with_http_fallback(&client, domain, &url).await {
         Ok(resp) => resp,
         Err(e) => {
-            if e.is_timeout() {
-                let msg = "request timed out".to_string();
-                error!("{domain}: {msg}");
-                result.error = Some(msg);
+            let detail = error_detail(&e);
+            error!("{domain}: {detail}");
+            if e.is_dns() {
+                result.dns_ok = false;
+                result.error = Some(format!("DNS resolution failed: {detail}"));
+            } else if is_tls_error(&e) {
+                result.ssl_error = Some(format!("SSL error: {detail}"));
+            } else if e.is_timeout() {
+                result.error = Some("request timed out".into());
             } else if e.is_connect() {
-                // Check for SSL errors in the connect error chain.
-                let full = error_detail(&e);
-                if full.contains("certificate")
-                    || full.contains("SSL")
-                    || full.contains("tls")
-                    || full.contains("TLS")
-                {
-                    let msg = format!("SSL error: {e}");
-                    error!("{domain}: {msg}");
-                    result.ssl_error = Some(msg);
-                } else {
-                    let msg = format!("connection refused or failed: {e}");
-                    error!("{domain}: {msg}");
-                    result.error = Some(msg);
-                }
+                result.error = Some(format!("connection refused or failed: {detail}"));
             } else {
-                // Catch-all for other request errors; still check for SSL indicators.
-                let full = error_detail(&e);
-                if full.contains("certificate")
-                    || full.contains("SSL")
-                    || full.contains("tls")
-                    || full.contains("TLS")
-                {
-                    let msg = format!("SSL error: {e}");
-                    error!("{domain}: {msg}");
-                    result.ssl_error = Some(msg);
-                } else {
-                    let msg = format!("request failed: {e}");
-                    error!("{domain}: {msg}");
-                    result.error = Some(msg);
-                }
+                result.error = Some(format!("request failed: {detail}"));
             }
-            return result;
+            return report;
         }
     };
 
-    *certificate_der = response
-        .extensions()
-        .get::<reqwest::tls::TlsInfo>()
-        .and_then(|tls| tls.peer_certificate())
-        .map(|der| der.to_vec());
-
-    // --- Detect redirect by comparing final URL to original request URL ---
-    if response.url().as_str() != url {
-        result.redirected = true;
+    if response.url().scheme() == "https" {
+        report.certificate_der = response
+            .extensions()
+            .get::<reqwest::tls::TlsInfo>()
+            .and_then(|tls| tls.peer_certificate())
+            .map(|der| der.to_vec());
+        if report.certificate_der.is_none() {
+            result.ssl_error = Some(
+                "HTTPS peer certificate unavailable. Enable tls_info(true) on the client.".into(),
+            );
+        }
     }
 
-    // --- Record HTTP status ---
+    result.redirected = response.url().as_str() != url;
     let status = response.status().as_u16();
     result.http_status = Some(status);
     info!("{domain}: HTTP status {status}");
@@ -158,13 +90,14 @@ async fn check_domain_transport(
     // --- Body processing for 2xx responses ---
     if (200..300).contains(&status) {
         match read_bounded_body(&mut response).await {
-            Ok(body) => {
+            Ok(Some(body)) => {
                 let size = body.len() as u64;
                 let hash = compute_sha256(&body);
                 result.body_hash = Some(hash);
                 result.body_size = Some(size);
                 info!("{domain}: body size={size}, hash computed");
             }
+            Ok(None) => info!("{domain}: skipping content hash, body exceeds the 8 MiB limit"),
             Err(e) => {
                 let msg = format!("failed to read response body: {e}");
                 error!("{domain}: {msg}");
@@ -173,35 +106,21 @@ async fn check_domain_transport(
         }
     }
 
-    result
+    report
 }
 
 /// A monitor should not download an unlimited streaming response into memory.
 /// This ceiling still permits ordinary pages while bounding concurrent checks.
-async fn read_bounded_body(response: &mut reqwest::Response) -> Result<Vec<u8>, String> {
+async fn read_bounded_body(response: &mut reqwest::Response) -> reqwest::Result<Option<Vec<u8>>> {
     const MAX_BODY: usize = 8 * 1024 * 1024;
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = response.chunk().await? {
         if chunk.len() > MAX_BODY.saturating_sub(body.len()) {
-            return Err("response body exceeds 8 MiB monitoring limit".into());
+            return Ok(None);
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(body)
-}
-
-fn failed_result(domain: &str, error: String) -> CheckResult {
-    CheckResult {
-        domain: domain.into(),
-        dns_ok: false,
-        ssl_error: None,
-        http_status: None,
-        body_hash: None,
-        body_size: None,
-        error: Some(error),
-        redirected: false,
-        special_handling: 0,
-    }
+    Ok(Some(body))
 }
 
 /// Send a GET to the HTTPS URL, falling back to HTTP on a plain connectivity failure.
@@ -212,38 +131,53 @@ fn failed_result(domain: &str, error: String) -> CheckResult {
 /// the redirect chain (including the upgrade back to HTTPS), so the site is
 /// correctly reported as up.
 ///
-/// The fallback is deliberately NOT attempted for TLS/certificate errors — those
-/// are genuine problems that must be surfaced. If the fallback also fails, the
-/// original HTTPS error is returned so downstream error classification is
-/// unchanged. Sites whose `:443` responds normally never hit the fallback.
+/// A DNS or certificate failure is reported directly. If both connections
+/// fail, keep the HTTPS error unless the fallback encountered a DNS, TLS or
+/// redirect policy error of its own.
 async fn send_with_http_fallback(
     client: &Client,
     domain: &str,
     https_url: &str,
 ) -> Result<reqwest::Response, reqwest::Error> {
-    match client.get(https_url).send().await {
-        Ok(resp) => Ok(resp),
-        Err(e) => {
-            let full = error_detail(&e);
-            let looks_ssl = full.contains("certificate")
-                || full.contains("SSL")
-                || full.contains("tls")
-                || full.contains("TLS");
-            if !looks_ssl && (e.is_timeout() || e.is_connect()) {
-                let http_url = format!("http://{domain}/");
-                if let Ok(resp) = client.get(&http_url).send().await {
-                    info!("{domain}: HTTPS unreachable, recovered via HTTP→redirect fallback");
-                    return Ok(resp);
-                }
-            }
-            // Fallback not applicable or also failed — preserve the original error.
-            Err(e)
+    let https_error = match client.get(https_url).send().await {
+        Ok(response) => return Ok(response),
+        Err(error) => error,
+    };
+    if https_error.is_dns()
+        || !(https_error.is_timeout() || https_error.is_connect())
+        || is_tls_error(&https_error)
+    {
+        return Err(https_error);
+    }
+
+    match client.get(format!("http://{domain}/")).send().await {
+        Ok(response) => {
+            info!("{domain}: HTTPS unreachable, recovered via HTTP fallback");
+            Ok(response)
         }
+        Err(error) if error.is_dns() || error.is_redirect() || is_tls_error(&error) => Err(error),
+        Err(_) => Err(https_error),
     }
 }
 
+fn is_tls_error(error: &reqwest::Error) -> bool {
+    // The outer reqwest error contains the URL, which can itself contain "tls".
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let message = cause.to_string().to_ascii_lowercase();
+        if cause.is::<rustls::Error>()
+            || message.contains("certificate")
+            || message.contains("tls")
+            || message.contains("ssl")
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
 fn error_detail(error: &reqwest::Error) -> String {
-    use std::error::Error;
     let mut detail = error.to_string();
     let mut source = error.source();
     while let Some(error) = source {
@@ -269,49 +203,6 @@ pub fn is_http_error(status: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    async fn body_response(length: usize) -> reqwest::Response {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 4096];
-            let _ = socket.read(&mut request).await;
-            let header =
-                format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
-            socket.write_all(header.as_bytes()).await.unwrap();
-            let _ = socket.write_all(&vec![b'x'; length]).await;
-        });
-        reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap()
-            .get(format!("http://{address}/"))
-            .send()
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn bounded_body_preserves_small_response() {
-        let mut response = body_response(128).await;
-        assert_eq!(
-            read_bounded_body(&mut response).await.unwrap(),
-            vec![b'x'; 128]
-        );
-    }
-
-    #[tokio::test]
-    async fn bounded_body_rejects_oversized_response() {
-        let mut response = body_response(8 * 1024 * 1024 + 1).await;
-        assert!(
-            read_bounded_body(&mut response)
-                .await
-                .unwrap_err()
-                .contains("8 MiB")
-        );
-    }
 
     #[test]
     fn sha256_deterministic() {

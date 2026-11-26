@@ -7,8 +7,7 @@ rust-version = "1.97"
 [dependencies]
 uptime-store = { path = "uptime-store", features = ["file"] }
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.13", features = ["rustls", "json"], default-features = false }
-hickory-resolver = "0.26"
+reqwest = { version = "0.13.5", features = ["rustls", "json"], default-features = false }
 lettre = { version = "0.11", features = ["tokio1-native-tls", "smtp-transport", "builder"] }
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
@@ -19,12 +18,13 @@ hex = "0.4"
 chrono = "0.4"
 log = "0.4"
 env_logger = "0.11"
-rustls = { version = "0.23", features = ["ring"] }
+rustls = { version = "0.23", features = ["aws-lc-rs"] }
 webpki-roots = "1"
 x509-parser = "0.18"
 
 [dev-dependencies]
 proptest = "1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"
 # Used by tests/standalone.rs to decode SMTP AUTH PLAIN and RFC 2047 headers.
 base64 = "0.22"

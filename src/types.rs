@@ -36,6 +36,7 @@ impl From<std::io::Error> for AppError {
 }
 
 /// Result of a single domain health check.
+#[derive(Default)]
 pub struct CheckResult {
     pub domain: String,
     pub dns_ok: bool,
