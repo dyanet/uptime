@@ -1,29 +1,35 @@
+use std::error::Error;
 use std::time::Duration;
 
-use hickory_resolver::Resolver;
-use hickory_resolver::config::{GOOGLE, ResolverConfig};
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use log::{error, info};
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 
 use crate::types::CheckResult;
 
-/// Perform a full health check on a single domain: DNS → HTTPS GET → SSL → content hash.
-///
-/// On DNS failure, remaining checks are skipped and `dns_ok` is set to `false`.
+/// Check a domain using the system resolver and the same trust roots as the expiry probe.
 pub async fn check_domain(domain: &str, timeout: Duration) -> CheckResult {
-    let client = match Client::builder().timeout(timeout).build() {
+    let mut tls = crate::tls::client_config();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let client = match Client::builder()
+        .timeout(timeout)
+        .tls_backend_preconfigured(tls)
+        .build()
+    {
         Ok(client) => client,
         Err(error) => {
-            return failed_result(domain, format!("failed to build HTTP client: {error}"));
+            return CheckResult {
+                domain: domain.into(),
+                dns_ok: true,
+                error: Some(format!("failed to build HTTP client: {error}")),
+                ..Default::default()
+            };
         }
     };
     check_domain_with_client(domain, client).await
 }
 
-/// Check using the caller's transport policy. Hosted deployments can enforce
-/// public-address resolution and bounded redirects without changing standalone behavior.
+/// Use the caller's resolver, trust roots and redirect policy.
 pub async fn check_domain_with_client(domain: &str, client: Client) -> CheckResult {
     check_domain_report(domain, client).await.result
 }
@@ -34,112 +40,42 @@ pub struct TransportCheck {
     pub certificate_der: Option<Vec<u8>>,
 }
 
+/// Enable `tls_info(true)` on the client to include the final HTTPS peer's certificate.
 pub async fn check_domain_report(domain: &str, client: Client) -> TransportCheck {
-    let mut certificate_der = None;
-    let result = check_domain_transport(domain, client, &mut certificate_der).await;
-    TransportCheck {
-        result,
-        certificate_der,
-    }
-}
-
-async fn check_domain_transport(
-    domain: &str,
-    client: Client,
-    certificate_der: &mut Option<Vec<u8>>,
-) -> CheckResult {
-    let mut result = CheckResult {
-        domain: domain.to_string(),
-        dns_ok: false,
-        ssl_error: None,
-        http_status: None,
-        body_hash: None,
-        body_size: None,
-        error: None,
-        redirected: false,
-        special_handling: 0,
+    let mut report = TransportCheck {
+        result: CheckResult {
+            domain: domain.into(),
+            dns_ok: true,
+            ..Default::default()
+        },
+        certificate_der: None,
     };
-
-    // --- DNS resolution ---
-    let resolver = match Resolver::builder_with_config(
-        ResolverConfig::udp_and_tcp(&GOOGLE),
-        TokioRuntimeProvider::default(),
-    )
-    .build()
-    {
-        Ok(resolver) => resolver,
-        Err(error) => {
-            result.error = Some(format!("DNS resolver initialization failed: {error}"));
-            return result;
-        }
-    };
-
-    match resolver.lookup_ip(format!("{domain}.")).await {
-        Ok(lookup) if lookup.iter().next().is_some() => {
-            result.dns_ok = true;
-            info!("{domain}: DNS resolved successfully");
-        }
-        Ok(_) => {
-            let msg = "DNS resolved but returned no addresses".to_string();
-            error!("{domain}: {msg}");
-            result.error = Some(msg);
-            return result;
-        }
-        Err(e) => {
-            let msg = format!("DNS resolution failed: {e}");
-            error!("{domain}: {msg}");
-            result.error = Some(msg);
-            return result;
-        }
-    }
+    let result = &mut report.result;
 
     // --- HTTPS GET request ---
     let url = format!("https://{domain}/");
     let mut response = match send_with_http_fallback(&client, domain, &url).await {
         Ok(resp) => resp,
         Err(e) => {
-            if e.is_timeout() {
-                let msg = "request timed out".to_string();
-                error!("{domain}: {msg}");
-                result.error = Some(msg);
+            let detail = error_detail(&e);
+            error!("{domain}: {detail}");
+            if e.is_dns() {
+                result.dns_ok = false;
+                result.error = Some(format!("DNS resolution failed: {detail}"));
+            } else if is_tls_error(&e) {
+                result.ssl_error = Some(format!("SSL error: {detail}"));
+            } else if e.is_timeout() {
+                result.error = Some("request timed out".into());
             } else if e.is_connect() {
-                // Check for SSL errors in the connect error chain.
-                let full = error_detail(&e);
-                if full.contains("certificate")
-                    || full.contains("SSL")
-                    || full.contains("tls")
-                    || full.contains("TLS")
-                {
-                    let msg = format!("SSL error: {e}");
-                    error!("{domain}: {msg}");
-                    result.ssl_error = Some(msg);
-                } else {
-                    let msg = format!("connection refused or failed: {e}");
-                    error!("{domain}: {msg}");
-                    result.error = Some(msg);
-                }
+                result.error = Some(format!("connection refused or failed: {detail}"));
             } else {
-                // Catch-all for other request errors; still check for SSL indicators.
-                let full = error_detail(&e);
-                if full.contains("certificate")
-                    || full.contains("SSL")
-                    || full.contains("tls")
-                    || full.contains("TLS")
-                {
-                    let msg = format!("SSL error: {e}");
-                    error!("{domain}: {msg}");
-                    result.ssl_error = Some(msg);
-                } else {
-                    let msg = format!("request failed: {e}");
-                    error!("{domain}: {msg}");
-                    result.error = Some(msg);
-                }
+                result.error = Some(format!("request failed: {detail}"));
             }
-            return result;
+            return report;
         }
     };
 
-    *certificate_der = response
+    report.certificate_der = response
         .extensions()
         .get::<reqwest::tls::TlsInfo>()
         .and_then(|tls| tls.peer_certificate())
@@ -173,7 +109,7 @@ async fn check_domain_transport(
         }
     }
 
-    result
+    report
 }
 
 /// A monitor should not download an unlimited streaming response into memory.
@@ -190,20 +126,6 @@ async fn read_bounded_body(response: &mut reqwest::Response) -> Result<Vec<u8>, 
     Ok(body)
 }
 
-fn failed_result(domain: &str, error: String) -> CheckResult {
-    CheckResult {
-        domain: domain.into(),
-        dns_ok: false,
-        ssl_error: None,
-        http_status: None,
-        body_hash: None,
-        body_size: None,
-        error: Some(error),
-        redirected: false,
-        special_handling: 0,
-    }
-}
-
 /// Send a GET to the HTTPS URL, falling back to HTTP on a plain connectivity failure.
 ///
 /// Some apex domains only listen on port 80 to issue a redirect to an HTTPS host
@@ -212,38 +134,61 @@ fn failed_result(domain: &str, error: String) -> CheckResult {
 /// the redirect chain (including the upgrade back to HTTPS), so the site is
 /// correctly reported as up.
 ///
-/// The fallback is deliberately NOT attempted for TLS/certificate errors — those
-/// are genuine problems that must be surfaced. If the fallback also fails, the
-/// original HTTPS error is returned so downstream error classification is
-/// unchanged. Sites whose `:443` responds normally never hit the fallback.
+/// DNS, TLS and redirect failures on either attempt must reach the alert logic.
 async fn send_with_http_fallback(
     client: &Client,
     domain: &str,
     https_url: &str,
 ) -> Result<reqwest::Response, reqwest::Error> {
-    match client.get(https_url).send().await {
-        Ok(resp) => Ok(resp),
-        Err(e) => {
-            let full = error_detail(&e);
-            let looks_ssl = full.contains("certificate")
-                || full.contains("SSL")
-                || full.contains("tls")
-                || full.contains("TLS");
-            if !looks_ssl && (e.is_timeout() || e.is_connect()) {
-                let http_url = format!("http://{domain}/");
-                if let Ok(resp) = client.get(&http_url).send().await {
-                    info!("{domain}: HTTPS unreachable, recovered via HTTP→redirect fallback");
-                    return Ok(resp);
-                }
-            }
-            // Fallback not applicable or also failed — preserve the original error.
-            Err(e)
+    let https_error = match client.get(https_url).send().await {
+        Ok(response) => return Ok(response),
+        Err(error) => error,
+    };
+    if https_error.is_dns()
+        || !(https_error.is_timeout() || https_error.is_connect())
+        || is_tls_error(&https_error)
+    {
+        return Err(https_error);
+    }
+
+    match client.get(format!("http://{domain}/")).send().await {
+        Ok(response) => {
+            info!("{domain}: HTTPS unreachable, recovered via HTTP fallback");
+            Ok(response)
         }
+        Err(error) if error.is_dns() || error.is_redirect() || is_tls_error(&error) => Err(error),
+        Err(_) => Err(https_error),
     }
 }
 
+fn is_tls_error(error: &reqwest::Error) -> bool {
+    // The outer error includes the request URL. A hostname can contain "tls" or "ssl".
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if cause.is::<rustls::Error>() {
+            return true;
+        }
+        // hyper-rustls wraps the tokio-rustls I/O error in another io::Error.
+        // io::Error::source() can skip the wrapped error itself.
+        source = match cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(|e| e.get_ref())
+        {
+            Some(inner) => Some(inner as &dyn Error),
+            None => cause.source(),
+        };
+        if source.is_none() && error.is_connect() {
+            // Some handshake failures (including EOF) have only a text cause.
+            let message = cause.to_string().to_ascii_lowercase();
+            return message.contains("certificate")
+                || message.contains("tls")
+                || message.contains("ssl");
+        }
+    }
+    false
+}
+
 fn error_detail(error: &reqwest::Error) -> String {
-    use std::error::Error;
     let mut detail = error.to_string();
     let mut source = error.source();
     while let Some(error) = source {
@@ -269,6 +214,46 @@ pub fn is_http_error(status: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn http_fallback_surfaces_redirect_policy_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = http.local_addr().unwrap();
+        // Model ports 80 and 443 with an HTTP listener and a closed loopback port.
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = http.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let host = "tls-site.invalid";
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .resolve(host, address)
+            .redirect(reqwest::redirect::Policy::custom(|hop| {
+                hop.error("test redirect policy")
+            }))
+            .build()
+            .unwrap();
+        let https = format!("https://{host}:{}/", closed.port());
+        let domain = format!("{host}:{}", address.port());
+        let error = send_with_http_fallback(&client, &domain, &https)
+            .await
+            .unwrap_err();
+        assert!(error.is_redirect(), "{}", error_detail(&error));
+    }
 
     async fn body_response(length: usize) -> reqwest::Response {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

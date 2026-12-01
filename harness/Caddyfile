@@ -1,0 +1,9 @@
+https://untrusted.harness.test {
+	tls internal
+	respond "HTTPS reached" 200
+}
+
+# A mistaken downgrade after the certificate failure would mark the site up.
+http://untrusted.harness.test {
+	respond "HTTP fallback reached" 200
+}

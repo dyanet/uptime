@@ -52,7 +52,7 @@ Or set the `UPTIME_*` env vars and run `./target/release/uptime` with no flags.
 
 ### Try it locally
 
-`harness/run.sh` runs the Quick Start end-to-end on your machine with Docker: Mailpit stands in for the SMTP server and nginx for the monitored sites, and the script checks that the monitor logs each check, sends the startup/DNS/HTTP alert e-mails, shuts down cleanly on `SIGINT` and flags a content change after a restart.
+`harness/run.sh` runs the Quick Start against local HTTP and HTTPS sites. It checks the uptime log, DNS, HTTP and SSL alert emails in Mailpit, graceful shutdown on `SIGINT`, and content changes across a restart.
 
 ```bash
 ./harness/run.sh                                            # build from this checkout
@@ -81,7 +81,7 @@ Every option works as a CLI flag or an environment variable.
 | `--log-file` | `UPTIME_LOG_FILE` | `/data/uptime.jsonl` | JSONL uptime log path |
 | `--error-log` | `UPTIME_ERROR_LOG` | `/data/errors.jsonl` | JSONL error log path |
 
-**DNS resolution.** Domain checks resolve names through Google Public DNS (`8.8.8.8` / `8.8.4.4`), not through the host's configured resolver. Names that only exist in a private or split-horizon DNS zone are therefore not resolvable, and on networks that block outbound DNS to Google every domain is reported as a DNS failure. The SMTP host and the daily SSL-expiry probe use the system resolver.
+**DNS and TLS.** The standalone monitor uses its system resolver, including private DNS zones and Docker network aliases available where it runs. The HTTPS health check and the daily certificate-expiry probe both verify server certificates against the bundled Mozilla roots. The health check can retry over HTTP after a connection failure or timeout. A DNS or certificate failure produces an alert without an HTTP retry.
 
 ## Domain File Format
 
@@ -119,7 +119,7 @@ Each check appends a JSON line to the log file:
 | `timestamp` | string | RFC 3339 UTC |
 | `domain` | string | Domain checked |
 | `up` | bool | `true` if DNS ok, no SSL/connection error, HTTP 2xx/3xx |
-| `dns_ok` | bool | DNS resolution succeeded |
+| `dns_ok` | bool | False when the HTTP transport reports a DNS lookup failure |
 | `http_status` | int \| null | HTTP status code |
 | `ssl_error` | string \| null | SSL error detail |
 | `response_size` | int \| null | Body size in bytes (2xx only) |

@@ -111,16 +111,6 @@ fn check_ssl_expiry_host(host: &str, display_domain: Option<String>) -> SslExpir
         checked_host: display_domain.map(|_| host.to_string()),
     };
 
-    // Ensure a crypto provider is installed (idempotent after first call).
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-
     let server_name = match ServerName::try_from(domain.to_string()) {
         Ok(sn) => sn,
         Err(e) => {
@@ -129,7 +119,8 @@ fn check_ssl_expiry_host(host: &str, display_domain: Option<String>) -> SslExpir
         }
     };
 
-    let mut conn = match rustls::ClientConnection::new(Arc::new(config), server_name) {
+    let config = Arc::new(crate::tls::client_config());
+    let mut conn = match rustls::ClientConnection::new(config, server_name) {
         Ok(c) => c,
         Err(e) => {
             result.error = Some(format!("TLS connection setup: {e}"));

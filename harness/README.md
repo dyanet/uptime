@@ -14,6 +14,7 @@ local stand-ins:
 | `monitor` | the repo `Dockerfile` (or `$UPTIME_IMAGE`) | the thing under test |
 | `mailpit` | `axllent/mailpit` | SMTP server; every alert lands here (API + web UI on http://127.0.0.1:8025) |
 | `target`  | `nginx:alpine` | the "monitored sites": 200, 503 and a page the script rewrites |
+| `tls-target` | `caddy:2-alpine` | HTTPS with a certificate issued by its local CA, and an HTTP endpoint that returns 200 |
 
 ## What it proves
 
@@ -24,10 +25,11 @@ local stand-ins:
    `data/uptime.jsonl`.
 2. **Log contents**: `up.*` has `up=true`, `http_status=200`; `down.*` has
    `up=false`, `http_status=503`; `nxdomain.invalid` has `dns_ok=false`.
+   For `untrusted.harness.test`, DNS succeeds, both TLS probes reject the
+   certificate, and the health check records an SSL error with no HTTP status.
 3. **Alert e-mails**: "Monitoring started" to the global recipient
-   (`ops@harness.test`), "HTTP Error — down.127.0.0.1.nip.io" to the per-domain
-   recipient (`watcher@harness.test`), "DNS Error — nxdomain.invalid" to
-   `alerts@harness.test`.
+   (`ops@harness.test`), HTTP and SSL errors to the per-domain recipient
+   (`watcher@harness.test`), and "DNS Error — nxdomain.invalid" to `alerts@harness.test`.
 4. **Graceful shutdown**: `SIGINT` produces a "Monitoring stopped" e-mail and
    the container exits; `data/baselines.json` is persisted. (Compose prints
    `Killing`/`Killed` for the signal step; that is its wording for any signal.
@@ -37,7 +39,7 @@ local stand-ins:
    `special_handling=1` (compared against the persisted baseline).
 6. **No content-change e-mail**: the monitor only flags content changes in the
    log; it no longer e-mails about them (the portal classifies and e-mails).
-   Every message in Mailpit is one of started / stopped / HTTP Error / DNS Error.
+   Every message in Mailpit is one of started / stopped / HTTP Error / SSL Error / DNS Error.
 
 ## Running it
 
@@ -68,32 +70,18 @@ Generated files (`harness/data/uptime.jsonl`, `baselines.json`, `errors.jsonl`,
 `compose.log`) are git-ignored; `env` and `domains.csv` are committed and
 contain no secrets.
 
-## The DNS dependency
+## DNS and TLS fixtures
 
-The monitor's checker resolves domains through Google Public DNS
-(`8.8.8.8`/`8.8.4.4`), not through the host or Docker resolver. The harness
-therefore cannot use `/etc/hosts` or Docker service names for the monitored
-sites. Instead it uses public wildcard names that resolve to `127.0.0.1`:
-
-- `up.127.0.0.1.nip.io`, `down.127.0.0.1.nip.io`, `changed.127.0.0.1.nip.io`
-  (healthy / 503 / rewritable), and
-- `nxdomain.invalid`, which never resolves.
-
-and runs the monitor with `network_mode: "service:target"`, so that
-`127.0.0.1` inside the monitor container *is* the nginx container. nginx
-listens on port 80 only; the HTTPS attempt is refused, which triggers the
-monitor's documented HTTP fallback, and nginx then answers by `server_name`.
-
-If `*.127.0.0.1.nip.io` cannot be resolved via `8.8.8.8` from inside Docker
-(nip.io outage, or a network that blocks Google DNS), step 1 times out and the
-script says so. Check with:
-
-```bash
-docker run --rm alpine nslookup up.127.0.0.1.nip.io 8.8.8.8
-```
-
-The SMTP host (`mailpit`) is resolved by the system resolver, so Docker's
-service discovery works for it.
+Docker DNS resolves the `*.harness.test` aliases inside the Compose network.
+The three nginx sites listen on port 80 so a refused HTTPS connection exercises
+the HTTP fallback. Caddy serves `untrusted.harness.test` over both HTTPS and
+HTTP. The fixture supplies a system CA bundle that trusts its certificate,
+and its health check verifies the certificate with that bundle. The monitor
+receives the same bundle through `SSL_CERT_FILE`. Both probes must still reject
+the certificate using their bundled Mozilla roots. An incorrect fallback after
+a certificate error would reach Caddy's HTTP 200 endpoint.
+The reserved name `nxdomain.invalid` exercises DNS failure. Both image modes
+use these same fixtures and assertions.
 
 ## Looking at the mail
 
@@ -108,12 +96,13 @@ curl -s -G --data-urlencode 'query=subject:"DNS Error"' http://127.0.0.1:8025/ap
 ## Adapting it
 
 - **Different scenarios**: add a `server` block to `nginx/default.conf` with a
-  new `<name>.127.0.0.1.nip.io` server name and a row to `data/domains.csv`,
+  new `<name>.harness.test` server name, a matching `target` network alias
+  in `docker-compose.yml` and a row to `data/domains.csv`,
   then add `assert_field` / `assert_mail` lines to `run.sh`.
 - **Real SMTP**: point `data/env` at your relay (and set `UPTIME_SMTP_TLS=true`);
   the Mailpit assertions in `run.sh` then no longer apply.
-- **Real sites**: any public domain can go into `data/domains.csv`; the
-  `network_mode` trick only matters for the local nginx names.
+- **Real sites**: add a public domain to `data/domains.csv`. Docker forwards
+  external lookups to its configured resolver.
 - **Intervals**: the monitor accepts `30m`, `1h`, `3h`, `24h` only. The harness
   relies on the first cycle running immediately at start-up, which is why it
   restarts the monitor to trigger the second cycle instead of waiting 30 min.

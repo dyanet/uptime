@@ -8,5 +8,6 @@ pub mod config;
 pub mod domain;
 pub mod error_log;
 pub mod ssl_expiry;
+mod tls;
 pub mod types;
 pub mod uptime_log;

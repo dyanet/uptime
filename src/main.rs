@@ -6,6 +6,7 @@ mod domain;
 mod error_log;
 mod ghost;
 mod ssl_expiry;
+mod tls;
 mod types;
 mod uptime_log;
 
