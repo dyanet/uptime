@@ -3,7 +3,7 @@
 #
 # Runs the README Quick Start exactly as documented (a data/ directory with
 # `env` and `domains.csv`, mounted at /data) against local stand-ins for the
-# outside world: Mailpit as the SMTP server, nginx as the monitored sites.
+# outside world: Mailpit for SMTP, nginx for HTTP and Caddy for untrusted TLS.
 # Then checks that the monitor logs, alerts, shuts down gracefully and detects
 # a content change across a restart. See harness/README.md.
 #
@@ -15,8 +15,7 @@
 #   MAILPIT_PORT=9025 ./harness/run.sh                          # if 8025 is taken
 #
 # Requires: docker with compose v2, curl. jq is optional (grep fallback).
-# Network: the monitor resolves names ONLY via Google public DNS (8.8.8.8), so
-# *.127.0.0.1.nip.io must be resolvable through it from inside Docker.
+# The .test names resolve to fixtures on the Compose network.
 # Runs under bash on Linux, macOS and Git Bash on Windows.
 set -euo pipefail
 
@@ -32,9 +31,10 @@ CHANGED_PAGE="$HERE/nginx/html/changed/index.html"
 CHANGED_V1='<!doctype html><title>changed</title><h1>Harness page: version 1</h1>'
 CHANGED_V2='<!doctype html><title>changed</title><h1>Harness page: version 2 - the content changed</h1>'
 
-UP_DOMAIN=up.127.0.0.1.nip.io
-DOWN_DOMAIN=down.127.0.0.1.nip.io
-CHANGED_DOMAIN=changed.127.0.0.1.nip.io
+UP_DOMAIN=up.harness.test
+DOWN_DOMAIN=down.harness.test
+CHANGED_DOMAIN=changed.harness.test
+TLS_DOMAIN=untrusted.harness.test
 NX_DOMAIN=nxdomain.invalid
 
 START_TS=$(date +%s)
@@ -140,7 +140,7 @@ assert_field() {
 
 all_domains_logged() {
   local d
-  for d in "$UP_DOMAIN" "$DOWN_DOMAIN" "$CHANGED_DOMAIN" "$NX_DOMAIN"; do
+  for d in "$UP_DOMAIN" "$DOWN_DOMAIN" "$CHANGED_DOMAIN" "$TLS_DOMAIN" "$NX_DOMAIN"; do
     [ "$(line_count "$d")" -ge 1 ] || return 1
   done
 }
@@ -235,14 +235,14 @@ printf '%s\n' "$CHANGED_V1" > "$CHANGED_PAGE"
 
 # ── 3. start ─────────────────────────────────────────────────────────────────
 
-log "starting mailpit, target (nginx) and monitor"
+log "starting Mailpit, HTTP and TLS targets, and monitor"
 compose up -d --no-build
 
 # ── 4. first check cycle (runs immediately on start) ─────────────────────────
 
-wait_until 120 "first check cycle (all 4 domains in data/uptime.jsonl)" all_domains_logged \
-  || die "monitor did not log all four domains within 120s. The monitor resolves names ONLY via Google DNS (8.8.8.8): is *.127.0.0.1.nip.io resolvable through it from inside Docker?"
-pass "first cycle logged all four domains"
+wait_until 120 "first check cycle (all domains in data/uptime.jsonl)" all_domains_logged \
+  || die "monitor did not log every domain within 120s. Check the monitor logs and the Docker DNS aliases."
+pass "first cycle logged all five domains"
 
 # ── 5. uptime.jsonl assertions ───────────────────────────────────────────────
 
@@ -254,6 +254,19 @@ assert_field "$DOWN_DOMAIN"    http_status      503
 assert_field "$CHANGED_DOMAIN" up               true
 assert_field "$CHANGED_DOMAIN" http_status      200
 assert_field "$CHANGED_DOMAIN" special_handling 0
+assert_field "$TLS_DOMAIN"     dns_ok           true
+assert_field "$TLS_DOMAIN"     up               false
+assert_field "$TLS_DOMAIN"     http_status      null
+if [[ $(field "$(last_line "$TLS_DOMAIN")" ssl_error) == *certificate* ]]; then
+  pass "$TLS_DOMAIN: untrusted certificate reported as an SSL error"
+else
+  fail "$TLS_DOMAIN: expected a certificate error in uptime.jsonl"
+fi
+if compose logs --no-color monitor | grep -F "$TLS_DOMAIN: SSL expiry check failed" | grep -F 'certificate' >/dev/null; then
+  pass "$TLS_DOMAIN: daily expiry probe rejected the certificate"
+else
+  fail "$TLS_DOMAIN: expected a certificate error from the daily expiry probe"
+fi
 assert_field "$NX_DOMAIN"      dns_ok           false
 assert_field "$NX_DOMAIN"      up               false
 
@@ -264,6 +277,7 @@ Q_STOPPED='subject:"Monitoring stopped" to:ops@harness.test'
 # Two ASCII phrase terms instead of the em-dash subject: non-ASCII query text is
 # mangled between Git Bash and curl on Windows, and Mailpit ANDs the terms.
 Q_HTTP="subject:\"HTTP Error\" subject:\"${DOWN_DOMAIN}\" to:watcher@harness.test"
+Q_SSL="subject:\"SSL Error\" subject:\"${TLS_DOMAIN}\" to:watcher@harness.test"
 Q_DNS="subject:\"DNS Error\" subject:\"${NX_DOMAIN}\" to:alerts@harness.test"
 Q_CONTENT='subject:"Content changed"'
 
@@ -271,6 +285,7 @@ Q_CONTENT='subject:"Content changed"'
 wait_until 60 "alert e-mails to arrive in Mailpit" have_mail "$Q_DNS" || true
 assert_mail "'Monitoring started' to ops@harness.test"            "$Q_STARTED" 1
 assert_mail "'HTTP Error — $DOWN_DOMAIN' to watcher@harness.test" "$Q_HTTP"    1
+assert_mail "'SSL Error — $TLS_DOMAIN' to watcher@harness.test"   "$Q_SSL"     1
 assert_mail "'DNS Error — $NX_DOMAIN' to alerts@harness.test"     "$Q_DNS"     1
 
 # ── 7. content change detected across a graceful restart ────────────────────
@@ -323,13 +338,14 @@ N_TOTAL=$(mail_total)
 N_STARTED=$(mail_count "$Q_STARTED")
 N_STOPPED=$(mail_count "$Q_STOPPED")
 N_HTTP=$(mail_count 'subject:"HTTP Error"')
+N_SSL=$(mail_count 'subject:"SSL Error"')
 N_DNS=$(mail_count 'subject:"DNS Error"')
-N_EXPECTED=$((N_STARTED + N_STOPPED + N_HTTP + N_DNS))
+N_EXPECTED=$((N_STARTED + N_STOPPED + N_HTTP + N_SSL + N_DNS))
 log "mailbox grew from $MAIL_BEFORE_RESTART to $N_TOTAL messages across the restart"
 if [ "$N_TOTAL" = "$N_EXPECTED" ]; then
-  pass "every e-mail is started/stopped/HTTP Error/DNS Error ($N_STARTED+$N_STOPPED+$N_HTTP+$N_DNS = $N_TOTAL)"
+  pass "every e-mail is started/stopped/HTTP Error/SSL Error/DNS Error ($N_EXPECTED = $N_TOTAL)"
 else
-  fail "mail total $N_TOTAL != started $N_STARTED + stopped $N_STOPPED + http $N_HTTP + dns $N_DNS"
+  fail "mail total $N_TOTAL != started $N_STARTED + stopped $N_STOPPED + http $N_HTTP + ssl $N_SSL + dns $N_DNS"
 fi
 
 log "done"

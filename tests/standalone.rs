@@ -6,11 +6,8 @@
 //! that the monitor actually monitors, logs and alerts. No Docker, no
 //! privileged ports.
 //!
-//! Network: the checker resolves names with hickory's `ResolverConfig::default()`,
-//! i.e. Google Public DNS (8.8.8.8 / 8.8.4.4) regardless of the host resolver,
-//! so the DNS test needs outbound DNS to Google. CI runners have it. On a
-//! network that blocks 8.8.8.8 the lookup retries for longer than the test's
-//! budget and the test fails; set `UPTIME_TEST_OFFLINE=1` to skip it there.
+//! The DNS failure test uses the system resolver and the reserved name
+//! `nxdomain.invalid`. Set `UPTIME_TEST_OFFLINE=1` to skip it when offline.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -549,7 +546,7 @@ fn tmp_leftovers(dir: &Path) -> Vec<PathBuf> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn monitors_logs_and_alerts_on_dns_failure() {
     if std::env::var_os("UPTIME_TEST_OFFLINE").is_some() {
-        eprintln!("skipping: UPTIME_TEST_OFFLINE is set (needs outbound DNS to 8.8.8.8)");
+        eprintln!("skipping DNS test because UPTIME_TEST_OFFLINE is set");
         return;
     }
     let sink = SmtpSink::start().await;
